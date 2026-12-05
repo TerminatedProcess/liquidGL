@@ -1,0 +1,19 @@
+# DivergentDevs launcher install contract (skill: divergentdevs-installer).
+#
+# One target, `main`: the liquidGL demo site (index.html + demos/, static nginx),
+# Coolify app liquidgl in the `liquidgl` Coolify project, at liquidgl.divergentdevs.com.
+# It deploys the fork's working branch `mryan` (see BRANCH in the installer).
+version: 1
+id: liquidgl
+name: liquidGL
+targets:
+  main: { installer: .divergentdevs/installer, card: liquidgl }
+
+card:
+  name: liquidGL
+  blurb: "Liquid glass in WebGPU/WebGL: demos of refraction, tint, aberration and fluid lenses"
+
+# COOLIFY_API_TOKEN: the installer's own credential — a request; the grant lives on
+# the VPS in /etc/divergentdevs/grants.yaml. The site itself needs no secrets.
+secrets:
+  COOLIFY_API_TOKEN: { from: platform }

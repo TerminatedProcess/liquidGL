@@ -1,0 +1,660 @@
+#!/usr/bin/env bash
+# .divergentdevs/installer — install/uninstall the liquidGL demo site (one target: main).
+#
+#   installer install   main [--recreate] [--dry-run]
+#   installer uninstall main [--yes]      [--dry-run]
+#   installer card      main
+#
+# DivergentDevs launcher install contract (skill: divergentdevs-installer). Trimmed from
+# touchstay-spec/.divergentdevs/installer (itself modelled on onboarding's, the proven
+# implementation). The site is static nginx with no volumes, env or secrets, so there
+# is no snapshot, backup, restore or reset.
+#
+#   stdout  is ONLY the card JSON, and only on a successful install (fd 3 is the real
+#           stdout; fd 1 is redirected to stderr for the whole script).
+#   stderr  is the human log, streamed to the UI while the run happens.
+#   exit 0  means it worked; the card JSON is emitted last.
+#
+# `install` CONVERGES: an existing app keeps its uuid and is patched + redeployed.
+# The target is `main`, but the branch deployed is the fork's working branch (BRANCH).
+set -uo pipefail
+
+exec 3>&1 1>&2
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LIB="${DD_LIB:-$HERE/lib}"
+API="$LIB/coolify-api.sh"
+CONNECT_REPO="$LIB/connect-repo.sh"
+ADD_TUNNEL="$LIB/add-tunnel-host.sh"
+RM_TUNNEL="$LIB/remove-tunnel-host.sh"
+
+usage() {
+  cat <<'EOF'
+usage: installer install   main [--recreate] [--dry-run]
+       installer uninstall main [--yes]      [--dry-run]
+       installer card      main
+
+  --recreate   destroy the existing app first, then create fresh with a NEW uuid.
+               Without it, install converges in place. (No data is lost: the site
+               is static and rebuilt from the repo.)
+  --yes        skip the typed confirmation on uninstall/--recreate. Required when
+               stdin is not a TTY.
+  --dry-run    resolve and report everything, mutate nothing. Emits no card JSON.
+
+  card         print the launcher card JSON for a target and exit. Touches nothing.
+EOF
+}
+
+ACTION="${1:-}"; TARGET="${2:-}"
+RECREATE=0; ASSUME_YES=0; DRY=0
+for a in "${@:3}"; do
+  case "$a" in
+    --recreate) RECREATE=1 ;;
+    --yes|-y)   ASSUME_YES=1 ;;
+    --dry-run)  DRY=1 ;;
+    *) echo "installer: unknown argument '$a'"; usage; exit 2 ;;
+  esac
+done
+
+case "$ACTION" in install|uninstall|card) ;; *) usage; exit 2 ;; esac
+case "$TARGET" in
+  main) ;;
+  *) echo "installer: target must be main (got '${TARGET:-}')"; exit 2 ;;
+esac
+if [ "$ACTION" != install ] && [ "$RECREATE" = 1 ]; then
+  echo "installer: --recreate is an install flag"; exit 2
+fi
+
+if [ "$ACTION" != card ]; then
+  for f in "$API" "$CONNECT_REPO" "$ADD_TUNNEL"; do
+    [ -r "$f" ] || { echo "installer: missing helper $f"; exit 1; }
+  done
+  if [ "$ACTION" = uninstall ] || [ "$RECREATE" = 1 ]; then
+    [ -r "$RM_TUNNEL" ] || { echo "installer: missing helper $RM_TUNNEL"; exit 1; }
+  fi
+  for t in python3 ssh gh; do
+    command -v "$t" >/dev/null 2>&1 || { echo "installer: '$t' not on PATH"; exit 1; }
+  done
+fi
+
+# ── target facts ─────────────────────────────────────────────────────────────────
+DOMAIN_SUFFIX="${DD_DOMAIN_SUFFIX:-divergentdevs.com}"
+SSH_KEY="${DD_SSH_KEY:-$HOME/.ssh/divergentdevs_hetzner}"
+VPS="${DD_VPS:-debian@15.204.218.117}"
+export COOLIFY_HOST="${COOLIFY_HOST:-$VPS}"
+export COOLIFY_SSH_KEY="${COOLIFY_SSH_KEY:-$SSH_KEY}"
+SERVER_NAME="${COOLIFY_SERVER_NAME:-localhost}"
+
+GITREPO="${DD_GIT_REPO:-git@github.com:TerminatedProcess/liquidGL.git}"
+GITOWNER="${DD_GIT_OWNER:-TerminatedProcess/liquidGL}"
+# The fork keeps `main` as a clean mirror of upstream; the work (and this installer)
+# lives on `mryan`, which is the branch deployed.
+BRANCH="${DD_GIT_BRANCH:-mryan}"
+PROJECT_NAME=liquidgl
+NAME="liquidgl"
+DOMAIN="$NAME.$DOMAIN_SUFFIX"
+COMPOSE="/docker-compose.coolify.yml"
+COMPOSE_SERVICE=web
+APP_PORT=80
+
+SSH_CMD=(ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new "$VPS")
+
+PLACEHOLDER_UUID='(would be created)'
+
+log()  { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+die()  { printf 'installer: %s\n' "$*"; exit 1; }
+api()  { bash "$API" "$@"; }
+jqp()  { python3 -c "$1" 2>/dev/null; }
+
+would() {
+  if [ "$DRY" = 1 ]; then log "  [dry-run] would $*"; return 1; fi
+  return 0
+}
+
+# _app_uuid_by_name — echo this target's app uuid, empty if Coolify genuinely has no
+# such app. Exits NON-ZERO if the question could not be answered — that distinction
+# is load-bearing (see onboarding's installer for the incident this guards against:
+# a swallowed API error used to read as "app does not exist" and made uninstall
+# force-remove a healthy app).
+_app_uuid_by_name() {
+  local raw
+  raw="$(api GET /applications)" || return 1
+  printf '%s' "$raw" | NAME="$NAME" python3 -c '
+import json, os, sys
+name = os.environ["NAME"]
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    print(f"unparseable /applications response: {e}", file=sys.stderr)
+    raise SystemExit(1)
+apps = d.get("data") if isinstance(d, dict) else d
+if not isinstance(apps, list):
+    print(f"unexpected /applications shape: {type(apps).__name__}", file=sys.stderr)
+    raise SystemExit(1)
+print(next((a.get("uuid", "") for a in apps if a.get("name") == name), ""))
+'
+}
+
+_app_exists() {
+  [ -n "${1:-}" ] || return 1
+  local r
+  r="$(api GET "/applications/$1" 2>/dev/null | jqp "import sys,json
+try: print('yes' if json.load(sys.stdin).get('uuid') else 'no')
+except Exception: print('no')")"
+  [ "$r" = yes ]
+}
+
+_wait_deploy() {
+  local d="$1" i st
+  for i in $(seq 1 40); do
+    st="$(api GET "/deployments/$d" 2>/dev/null | jqp "import sys,json;print(json.load(sys.stdin).get('status','?'))")"
+    printf '  [%02d/40] %s\r' "$i" "${st:-?}"
+    case "$st" in finished) log ""; return 0 ;; failed) log ""; return 1 ;; esac
+    sleep 15
+  done
+  log ""
+  log "  timed out after ~10 minutes"
+  return 1
+}
+
+_deploy() {
+  api POST "/deploy?uuid=$UUID&force=true" \
+    | jqp "import sys,json;print(json.load(sys.stdin).get('deployments',[{}])[0].get('deployment_uuid',''))"
+}
+
+
+# ── remote helpers ───────────────────────────────────────────────────────────────
+# Fixed strings; values travel on stdin, never interpolated. See
+# lib/coolify-api.sh's header comment for the injection/`&`-truncation/process-table
+# reasons this matters.
+_remote() {
+  local script="$1"; shift
+  printf '%s\n' "$@" | "${SSH_CMD[@]}" "$script"
+}
+
+# Scoped strictly to this app's uuid. This VPS also hosts onboarding, ai-switchboard
+# and the marketing site — an empty variable here would turn a scoped teardown into
+# a fleet-wide one, hence the paranoid guards.
+_VPS_CLEANUP_SCRIPT='
+set -u
+read -r APP
+case "$APP" in
+  "" | *[!a-zA-Z0-9]* ) echo "  refusing cleanup: implausible app id"; exit 1 ;;
+esac
+for c in $(docker ps -aq --filter "name=${APP}"); do docker rm -f "$c" >/dev/null 2>&1; done
+for v in $(docker volume ls -q | grep "^${APP}"); do
+  docker volume rm "$v" >/dev/null 2>&1 && echo "  removed volume $v"
+done
+for n in "${APP}_default" "${APP}"; do
+  docker network rm "$n" >/dev/null 2>&1 && echo "  removed network $n"
+done
+rv=$(docker volume ls -q | grep "^${APP}" | tr "\n" " ")
+if [ -n "$rv" ]; then echo "  WARNING: volumes still present: $rv"; else echo "  leftovers for ${APP} clean"; fi
+'
+_vps_cleanup() {
+  local app="$1"
+  [ -n "$app" ] || { log "  refusing VPS cleanup: no app id"; return 1; }
+  _remote "$_VPS_CLEANUP_SCRIPT" "$app" 2>/dev/null
+}
+
+# Containers left behind when the Coolify record is already gone. This repo's
+# docker-compose.coolify.yml sets no `container_name:`, so Coolify names the live
+# container "web-<uuid>-<deploy-id>"; once the record (and its uuid) is gone, an
+# orphan can no longer be found by app NAME at all. This sweep is kept for parity and
+# is harmless, but it is NOT a reliable cleanup path here. Fixing that would mean
+# adding `container_name: liquidgl-web` to the compose file.
+_ORPHAN_SWEEP_SCRIPT='
+set -u
+read -r NAME
+case "$NAME" in "" | *[!a-zA-Z0-9-]* ) echo "  refusing sweep: implausible app name"; exit 1 ;; esac
+for c in $(docker ps -aq --filter "name=${NAME}-"); do
+  docker rm -f "$c" >/dev/null 2>&1 && echo "  removed orphaned container $c"
+done
+'
+
+confirm_destroy() {
+  local what="$1" reply
+  [ "$ASSUME_YES" != 1 ] || return 0
+  if [ ! -t 0 ]; then
+    log "  not a TTY and no --yes: skipping — $what"
+    return 1
+  fi
+  printf "Type '%s' to confirm: %s: " "$TARGET" "$what"
+  read -r reply
+  [ "$reply" = "$TARGET" ] && return 0
+  log "  got '$reply' — declined"
+  return 1
+}
+
+# destroy_app <uuid> — Coolify DELETE + VPS leftovers + tunnel ingress. No volumes hold
+# data here (static site), so there is no snapshot step.
+destroy_app() {
+  local app="$1"
+  log "  destroying Coolify app $app …"
+  api DELETE "/applications/$app?delete_configurations=true&delete_volumes=true&docker_cleanup=true&delete_connected_networks=true" \
+    | jqp "import sys,json
+try:
+    d=json.load(sys.stdin); print('  coolify:', d.get('message') or d)
+except Exception: print('  coolify: (no JSON body)')"
+  local gone=0 i
+  for i in $(seq 1 15); do
+    _app_exists "$app" || { gone=1; log "  app record removed"; break; }
+    sleep 3
+  done
+  if [ "$gone" != 1 ]; then
+    log "  ERROR: Coolify still has app $app after ~45s — stopping before touching volumes"
+    return 1
+  fi
+  log "  cleaning leftover volumes/networks …"
+  _vps_cleanup "$app"
+  log "  removing tunnel ingress for $DOMAIN …"
+  bash "$RM_TUNNEL" "$DOMAIN" 2>&1 | sed 's/^/  /' \
+    || log "  WARNING: tunnel ingress removal failed (harmless; the next install re-adds it)"
+}
+
+# Coolify keeps the PROJECT (the folder an app lives in) after the app is deleted, so an
+# uninstalled repo left an empty project behind and "uninstalled" did not look like
+# "never installed". Removed here — safely, because it is only ever deleted when it
+# holds nothing, and because resolve_infra CREATES it again on the next install.
+#
+# Guard order matters: count the applications FIRST. dev and uat share one
+# project, so tearing down dev must not delete the folder uat still lives in.
+destroy_project_if_empty() {
+  local info
+  info="$(api GET "/projects" 2>/dev/null | jqp "import sys,json
+try: print(next((p['uuid'] for p in json.load(sys.stdin) if p.get('name')=='$PROJECT_NAME'),''))
+except Exception: print('')")"
+  [ -n "$info" ] || { log "  no Coolify project named $PROJECT_NAME — nothing to clean up"; return 0; }
+
+  # An application reports `environment_id`; a project reports its environments' ids.
+  # That pair is the only linkage Coolify actually returns, so count through it —
+  # an earlier attempt looked for project_uuid/environment.project.uuid, which the
+  # applications endpoint does not emit, and would have counted zero for everything.
+  local envs
+  envs="$(api GET "/projects/$info" 2>/dev/null | jqp "import sys,json
+try: print(','.join(str(e.get('id')) for e in json.load(sys.stdin).get('environments',[])))
+except Exception: print('')")"
+  local left
+  left="$(api GET /applications 2>/dev/null | ENVS="$envs" jqp "import sys,json,os
+ids = {e for e in os.environ.get('ENVS','').split(',') if e}
+try: apps = json.load(sys.stdin)
+except Exception: print('?'); raise SystemExit
+print(sum(1 for a in apps if str(a.get('environment_id','')) in ids))")"
+
+  if [ "$left" = "?" ] || [ -z "${left:-}" ]; then
+    log "  could not count apps in project $PROJECT_NAME — leaving it alone"
+    return 0
+  fi
+  if [ "$left" != "0" ]; then
+    # dev and uat live in ONE project, so tearing down dev must never
+    # delete the folder uat still lives in.
+    log "  project $PROJECT_NAME still holds $left app(s) — left in place"
+    return 0
+  fi
+  if api DELETE "/projects/$info" >/dev/null 2>&1; then
+    log "  removed the now-empty Coolify project $PROJECT_NAME"
+  else
+    log "  WARNING: could not remove the empty Coolify project $PROJECT_NAME (harmless; the next install recreates it)"
+  fi
+}
+
+
+do_uninstall() {
+  step "uninstall $NAME"
+  local existing
+  existing="$(_app_uuid_by_name)" || die "could not ask Coolify whether $NAME exists — refusing to guess. Check the API token and retry."
+
+  if [ -z "$existing" ]; then
+    log "  no Coolify app named $NAME — already uninstalled"
+    if [ "$DRY" != 1 ] && confirm_destroy "force-remove any orphaned $NAME-* containers"; then
+      _remote "$_ORPHAN_SWEEP_SCRIPT" "$NAME" 2>/dev/null
+    fi
+    [ "$DRY" = 1 ] || destroy_project_if_empty
+    return 0
+  fi
+
+  log "  app: $NAME  (uuid $existing)"
+  log "  The site is static and rebuilt from the repo on install — no data is lost."
+  log "  The Cloudflare DNS record is left in place (see lib/remove-tunnel-host.sh)."
+
+  if [ "$DRY" = 1 ]; then
+    log "  [dry-run] would destroy $existing and remove the $DOMAIN tunnel ingress"
+    return 0
+  fi
+
+  confirm_destroy "remove $NAME" \
+    || die "not confirmed — nothing was changed. Pass --yes for an unattended run."
+
+  destroy_app "$existing" \
+    || die "teardown incomplete — exiting non-zero so the launcher keeps the '$NAME' card"
+  destroy_project_if_empty
+  step "uninstall done ($TARGET)"
+}
+
+# ── install ──────────────────────────────────────────────────────────────────────
+resolve_infra() {
+  step "resolving Coolify infrastructure"
+
+  SERVER="$(api GET /servers 2>/dev/null | jqp "import sys,json
+try: print(next((s['uuid'] for s in json.load(sys.stdin) if s.get('name')=='$SERVER_NAME'),''))
+except Exception: print('')")"
+  [ -n "$SERVER" ] || SERVER="${COOLIFY_SERVER_UUID:-}"
+  [ -n "$SERVER" ] || die "no Coolify server named '$SERVER_NAME' (set COOLIFY_SERVER_UUID to override)"
+
+  PROJECT="$(api GET /projects 2>/dev/null | jqp "import sys,json
+try: print(next((p['uuid'] for p in json.load(sys.stdin) if p.get('name')=='$PROJECT_NAME'),''))
+except Exception: print('')")"
+  if [ -z "$PROJECT" ]; then
+    if would "create Coolify project '$PROJECT_NAME'"; then
+      log "  creating Coolify project '$PROJECT_NAME' …"
+      PROJECT="$(api POST /projects \
+        '{"name":"liquidgl","description":"liquidGL demo site"}' \
+        | jqp "import sys,json
+try: print(json.load(sys.stdin).get('uuid',''))
+except Exception: print('')")"
+      [ -n "$PROJECT" ] || die "failed to create the '$PROJECT_NAME' project"
+    else
+      PROJECT="$PLACEHOLDER_UUID"
+    fi
+  fi
+
+  ENVNAME="$(api GET "/projects/$PROJECT" 2>/dev/null | jqp "import sys,json
+try:
+    e=json.load(sys.stdin).get('environments') or []; print(e[0]['name'] if e else 'production')
+except Exception: print('production')")"
+  [ -n "$ENVNAME" ] || ENVNAME=production
+
+  local keyname="deploy-${GITOWNER#*/}"
+  if [ "$DRY" = 1 ]; then
+    DEPLOYKEY="$(api GET /security/keys 2>/dev/null | jqp "import sys,json
+try: print(next((k['uuid'] for k in json.load(sys.stdin) if k.get('name')=='$keyname'),''))
+except Exception: print('')")"
+    [ -n "$DEPLOYKEY" ] || { DEPLOYKEY="$PLACEHOLDER_UUID"; log "  [dry-run] no '$keyname' key yet — would generate one"; }
+  else
+    log "  resolving deploy key ($keyname) …"
+    DEPLOYKEY="$(bash "$CONNECT_REPO" "$GITOWNER")"
+    [ -n "$DEPLOYKEY" ] || die "failed to resolve or create the deploy key"
+  fi
+
+  log "  server $SERVER   project $PROJECT   environment $ENVNAME   key $DEPLOYKEY"
+}
+
+create_app() {
+  log "  creating Coolify app $NAME (branch $BRANCH, compose $COMPOSE) …"
+  local body
+  body="$(PROJECT="$PROJECT" SERVER="$SERVER" ENVNAME="$ENVNAME" DEPLOYKEY="$DEPLOYKEY" \
+          APP_PORT="$APP_PORT" GITREPO="$GITREPO" BRANCH="$BRANCH" COMPOSE="$COMPOSE" NAME="$NAME" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({
+    "project_uuid": e["PROJECT"], "server_uuid": e["SERVER"],
+    "environment_name": e["ENVNAME"], "private_key_uuid": e["DEPLOYKEY"],
+    "git_repository": e["GITREPO"], "git_branch": e["BRANCH"],
+    "build_pack": "dockercompose", "docker_compose_location": e["COMPOSE"],
+    "ports_exposes": e["APP_PORT"],
+    "name": e["NAME"], "instant_deploy": False,
+}))')"
+  UUID="$(api POST /applications/private-deploy-key "$body" | jqp "import sys,json
+try:
+    d=json.load(sys.stdin); print(d.get('uuid') or d.get('data',{}).get('uuid') or '')
+except Exception: print('')")"
+  [ -n "$UUID" ] || die "app creation failed (no uuid returned)"
+  log "  created uuid $UUID"
+}
+
+converge_app() {
+  log "  app exists (uuid $UUID) — converging in place, uuid preserved"
+  # NO `private_key_uuid` here, deliberately — Coolify accepts it on create and
+  # REJECTS it on PATCH (a 422 that fails the whole body). See onboarding's
+  # installer for the full story of how that looked like a working converge for
+  # months while doing nothing.
+  local body
+  body="$(APP_PORT="$APP_PORT" GITREPO="$GITREPO" BRANCH="$BRANCH" COMPOSE="$COMPOSE" NAME="$NAME" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({
+    "git_repository": e["GITREPO"],
+    "git_branch": e["BRANCH"], "build_pack": "dockercompose",
+    "docker_compose_location": e["COMPOSE"], "name": e["NAME"],
+    "ports_exposes": e["APP_PORT"],
+}))')"
+  would "PATCH repo/branch/build pack/compose location/ports on $UUID" || return 0
+  _patch_app "$body" "config (repo, branch, build pack, compose location, ports)" --fatal
+}
+
+_patch_app() {
+  local body="$1" what="$2" fatal="${3:-}" resp
+  if resp="$(api PATCH "/applications/$UUID" "$body")"; then
+    log "  $what patched"
+    return 0
+  fi
+  log "  $what PATCH REJECTED: $(printf '%s' "$resp" | head -c 300)"
+  [ "$fatal" = "--fatal" ] || return 1
+  die "cannot continue — the card would claim something that was never configured"
+}
+
+# The request shape is NOT the response shape. `GET /applications/<uuid>` returns
+# docker_compose_domains as an object keyed by service name —
+# {"web":{"domain":"http://…"}} — but Coolify will not accept that on the way in.
+# Its validator (app/Http/Controllers/Api/ApplicationsController.php, read on the box
+# 2026-09-22) requires a LIST:
+#
+#     'docker_compose_domains'        => 'array|nullable',
+#     'docker_compose_domains.*'      => 'array:name,domain',
+#     'docker_compose_domains.*.name' => 'string|required',
+#
+# Sending the response shape omits the required `name`, and one rejected field fails
+# the whole body — so the domain would never attach and the card would point at a
+# host that was never wired. Send the list, matching onboarding's proven installer.
+wire_domain() {
+  log "  assigning $DOMAIN to the $COMPOSE_SERVICE service …"
+  _patch_app \
+    "{\"docker_compose_domains\":[{\"name\":\"$COMPOSE_SERVICE\",\"domain\":\"http://$DOMAIN\"}]}" \
+    "domain $DOMAIN" --fatal
+}
+
+# Traefik network heal (see onboarding's installer for why this is needed on every
+# fresh create: Coolify sometimes attaches the container to `<uuid>_default`, which
+# coolify-proxy is not on, giving a 504 until it's disconnected and the container
+# restarted).
+#
+# The container is found by "$COMPOSE_SERVICE-$APP" (service name + app uuid): the
+# compose file sets no `container_name:`, so Coolify names the live container
+# "web-<uuid>-<deploy-id>". The uuid is unique, so this scopes to this app alone.
+_HEAL_SCRIPT='
+set -uo pipefail
+read -r APP; read -r SERVICE; read -r HOST
+case "$APP"     in "" | *[!a-zA-Z0-9]* )    echo "refusing: implausible app id";    exit 1 ;; esac
+case "$SERVICE" in "" | *[!a-zA-Z0-9-]* )   echo "refusing: implausible service";   exit 1 ;; esac
+case "$HOST"    in "" | *[!a-zA-Z0-9.-]* )  echo "refusing: implausible hostname";  exit 1 ;; esac
+fc=$(docker ps --filter "name=${SERVICE}-${APP}" --format "{{.Names}}" | head -1)
+if [ -z "$fc" ]; then echo "no ${SERVICE}-${APP} container found"; exit 0; fi
+badnet="${APP}_default"
+if docker inspect "$fc" --format "{{range \$n,\$v := .NetworkSettings.Networks}}{{\$n}} {{end}}" | grep -qw "$badnet"; then
+  docker network disconnect "$badnet" "$fc" 2>/dev/null && echo "disconnected $fc from $badnet"
+  docker restart "$fc" >/dev/null && echo "restarted $fc"
+  sleep 5
+else
+  echo "$fc is not on $badnet (already healed)"
+fi
+for i in 1 2 3; do
+  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: ${HOST}" http://localhost:80/)
+  if [ "$code" = "200" ]; then echo "Traefik Host ${HOST} = 200"; exit 0; fi
+  sleep 3
+done
+echo "WARNING: Traefik Host ${HOST} = ${code} (expected 200)"
+'
+heal_traefik() {
+  log "  healing the Traefik network for $NAME …"
+  _remote "$_HEAL_SCRIPT" "$UUID" "$COMPOSE_SERVICE" "$DOMAIN" 2>&1 | sed 's/^/  /'
+}
+
+# The card the launcher will write.
+#
+# `repo` is not decoration: the Add-project picker filters out repos that already
+# have a card, so a card without it invites a duplicate add, and under the invoker
+# it is how the launcher knows which repo to check out to run *uninstall*.
+#
+# Deliberately absent: `visible`, `enabled`, `owner`, and x/y/w/h — layout is stored
+# per-user, and this app is usable the moment install finishes (no "announce
+# disabled, publish later" phase the way onboarding's website hand-off needs).
+# The card's TEXT comes from project.yaml's `card:` block, not from here. One source
+# of truth: the launcher reads the same block when the repo is added, so a card looks
+# right before it is ever installed, and changing a blurb no longer means editing this
+# script. Only what the installer alone knows is added here — the id, the url it just
+# wired up, and the repo it came from.
+#
+# This block is IDENTICAL in every installer; copy it verbatim. It hand-parses the two
+# shapes the manifest uses (block `key: value` and flow `{a: 1, b: 2}`) rather than
+# importing yaml, which is not guaranteed on the VPS.
+emit_card() {
+  MANIFEST="$HERE/project.yaml" TARGET="$TARGET" DOMAIN="$DOMAIN" NAME="$NAME" REPO="$GITOWNER" python3 - <<'PY'
+import json, os, re, sys
+e = os.environ
+text = open(e["MANIFEST"]).read()
+
+def block(name, src):
+    """Immediate children of a `name:` block, stopping at the first dedent."""
+    out, inb, ind = [], False, None
+    for raw in src.splitlines():
+        line = raw.replace("\t", "  ")
+        if not inb:
+            m = re.match(r"^(\s*)%s\s*:\s*$" % re.escape(name), line)
+            if m:
+                inb, ind = True, len(m.group(1))
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(re.match(r"^(\s*)", line).group(1)) <= ind:
+            break
+        out.append(line)
+    return out
+
+def unquote(v):
+    v = v.strip()
+    if len(v) > 1 and v[0] == v[-1] and v[0] in ("\"", "'"):
+        v = v[1:-1]
+    return v
+
+card = {}
+lines = block("card", text)
+for line in lines:
+    m = re.match(r"^\s*(name|blurb|img)\s*:\s*(.+)$", line)
+    if m:
+        card[m.group(1)] = unquote(m.group(2))
+# per-target overrides win over the base
+for line in block("targets", "\n".join(lines)):
+    m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*:\s*\{(.*)\}", line)
+    if not m or m.group(1) != e["TARGET"]:
+        continue
+    for k, v in re.findall(r"([A-Za-z0-9_]+)\s*:\s*((?:\"[^\"]*\")|(?:'[^']*')|[^,}]+)", m.group(2)):
+        if k in ("name", "blurb", "img"):
+            card[k] = unquote(v)
+
+if not card.get("name"):
+    sys.stderr.write("installer: project.yaml has no card.name - cannot emit a card\n")
+    raise SystemExit(1)
+
+card.update({"id": e["NAME"], "url": "https://" + e["DOMAIN"], "repo": e["REPO"]})
+# The Add-project picker keys on (repo, target): a card without `targets` claims the
+# whole repo. Array of strings (launcher normalizes with Array.isArray + string filter).
+card["targets"] = [e["TARGET"]]
+print(json.dumps(card))
+PY
+}
+
+do_install() {
+  step "install $NAME  (branch $BRANCH -> https://$DOMAIN)"
+  [ "$DRY" = 1 ] && log "  DRY RUN — nothing will be created, patched, deployed or destroyed"
+  resolve_infra
+
+  local existing
+  existing="$(_app_uuid_by_name)" || die "could not ask Coolify whether $NAME exists — refusing to guess. Check the API token and retry."
+
+  if [ "$RECREATE" = 1 ]; then
+    step "--recreate"
+    if [ -z "$existing" ]; then
+      log "  no existing $NAME — nothing to destroy, creating fresh"
+    else
+      log "  this destroys $NAME ($existing) and recreates it with a NEW uuid"
+      if [ "$DRY" = 1 ]; then
+        log "  [dry-run] would destroy $existing first"
+        existing=""
+      else
+        confirm_destroy "destroy and recreate $NAME" \
+          || die "not confirmed — nothing was changed."
+        destroy_app "$existing" \
+          || die "--recreate aborted: the old app is still there, so nothing was recreated"
+        existing=""
+      fi
+    fi
+  fi
+
+  step "Coolify app"
+  local created=0
+  if [ -n "$existing" ]; then
+    UUID="$existing"
+    converge_app
+  elif [ "$DRY" = 1 ]; then
+    UUID="$PLACEHOLDER_UUID"
+    log "  [dry-run] would create $NAME (branch $BRANCH, compose $COMPOSE)"
+    created=1
+  else
+    create_app
+    created=1
+  fi
+
+
+  step "Cloudflare tunnel ingress"
+  if would "ensure tunnel ingress for $DOMAIN"; then
+    bash "$ADD_TUNNEL" "$DOMAIN" 2>&1 | sed 's/^/  /' \
+      || log "  WARNING: add-tunnel-host.sh failed — verify $DOMAIN ingress by hand"
+  fi
+
+  step "deploy"
+  if [ "$DRY" = 1 ]; then
+    if [ "$created" = 1 ]; then
+      log "  [dry-run] would deploy, wire $DOMAIN, then redeploy to apply Traefik labels"
+    else
+      log "  [dry-run] would wire $DOMAIN, then deploy once"
+    fi
+  elif [ "$created" = 1 ]; then
+    # The domain PATCH only sticks once Coolify has parsed the compose file and
+    # learned the service names, which first happens on the first deploy.
+    local dep
+    dep="$(_deploy)"; [ -n "$dep" ] || die "deploy trigger failed"
+    log "  first deploy $dep (builds the image, parses the compose) …"
+    _wait_deploy "$dep" || die "first deploy failed — see the Coolify logs"
+    wire_domain
+    dep="$(_deploy)"; [ -n "$dep" ] || die "redeploy trigger failed"
+    log "  redeploy $dep (applies the Traefik labels) …"
+    _wait_deploy "$dep" || die "redeploy failed — see the Coolify logs"
+  else
+    wire_domain
+    local dep
+    dep="$(_deploy)"; [ -n "$dep" ] || die "deploy trigger failed"
+    log "  deploy $dep …"
+    _wait_deploy "$dep" || die "deploy failed — see the Coolify logs"
+  fi
+
+  step "post-deploy"
+  if would "heal the Traefik network and probe https://$DOMAIN"; then
+    heal_traefik
+  fi
+
+  step "install done ($TARGET) — https://$DOMAIN"
+  if [ "$DRY" = 1 ]; then
+    log "  [dry-run] the card the launcher would be handed:"
+    log "  $(emit_card)"
+    log "  (no card JSON on stdout — a dry run is not an install)"
+    return 0
+  fi
+  emit_card >&3
+}
+
+case "$ACTION" in
+  install)   do_install ;;
+  uninstall) do_uninstall ;;
+  card)      emit_card >&3 ;;
+esac

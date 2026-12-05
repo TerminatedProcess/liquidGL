@@ -1,0 +1,17 @@
+# liquidGL demo site on DivergentDevs. Installed by .divergentdevs/installer.
+#   Cloudflare Access -> Traefik -> web (nginx :80, static files)
+# No volumes, no env, no secrets.
+services:
+  web:
+    build:
+      context: .
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      # Container port only. Never publish a host port; Traefik reaches it by network.
+      - "80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
